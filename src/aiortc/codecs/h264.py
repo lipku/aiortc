@@ -19,7 +19,22 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BITRATE = 1000000  # 1 Mbps
 MIN_BITRATE = 500000  # 500 kbps
-MAX_BITRATE = 3000000  # 3 Mbps
+MAX_BITRATE_DEFAULT = 3000000  # 3 Mbps (fallback when resolution unknown)
+
+
+def get_max_bitrate(width: int, height: int) -> int:
+    """
+    Calculate adaptive max bitrate based on video resolution.
+
+    Uses sqrt scaling so higher resolutions get more bitrate with
+    diminishing returns, reflecting H.264's compression efficiency.
+
+    Reference: 640x480 (VGA) → 3 Mbps
+    """
+    pixels = width * height
+    base_pixels = 1280 * 720  # 1280x720 (HD) is the baseline for 3 Mbps
+    base_bitrate = 3000000
+    return int(base_bitrate * math.sqrt(pixels / base_pixels))
 
 MAX_FRAME_RATE = 30
 PACKET_MAX = 1300
@@ -127,6 +142,8 @@ class H264Encoder(Encoder):
         self.buffer_pts: Optional[int] = None
         self.codec: Optional[VideoCodecContext] = None
         self.__target_bitrate = DEFAULT_BITRATE
+        self.__width = 0
+        self.__height = 0
 
     @staticmethod
     def _packetize_fu_a(data: bytes) -> list[bytes]:
@@ -267,6 +284,8 @@ class H264Encoder(Encoder):
             frame.pict_type = av.video.frame.PictureType.NONE
 
         if self.codec is None:
+            self.__width = frame.width
+            self.__height = frame.height
             self.codec = av.CodecContext.create("libx264", "w")
             self.codec.width = frame.width
             self.codec.height = frame.height
@@ -310,7 +329,11 @@ class H264Encoder(Encoder):
 
     @target_bitrate.setter
     def target_bitrate(self, bitrate: int) -> None:
-        bitrate = max(MIN_BITRATE, min(bitrate, MAX_BITRATE))
+        if self.__width > 0 and self.__height > 0:
+            max_br = get_max_bitrate(self.__width, self.__height)
+        else:
+            max_br = MAX_BITRATE_DEFAULT
+        bitrate = max(MIN_BITRATE, min(bitrate, max_br))
         self.__target_bitrate = bitrate
 
 
