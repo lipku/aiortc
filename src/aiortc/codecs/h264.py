@@ -17,24 +17,44 @@ from .base import Decoder, Encoder
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BITRATE = 1000000  # 1 Mbps
-MIN_BITRATE = 500000  # 500 kbps
+
+def _has_nvenc() -> bool:
+    """
+    Return whether the h264_nvenc encoder is compiled into FFmpeg.
+
+    Note that even when the codec is available, initializing it can still
+    fail at runtime (for example when no NVIDIA GPU is present); that case
+    is handled by falling back to libx264 when creating the codec.
+    """
+    try:
+        av.Codec("h264_nvenc", "w")
+    except ValueError:
+        return False
+    return True
+
+
+_NVENC_AVAILABLE = _has_nvenc()
+
+DEFAULT_BITRATE = 2000000  # 2 Mbps
+MIN_BITRATE = 1000000  # 1 Mbps
 MAX_BITRATE_DEFAULT = 3000000  # 3 Mbps (fallback when resolution unknown)
 
 
-def get_max_bitrate(width: int, height: int) -> int:
+def get_adaptive_bitrate(width: int, height: int) -> tuple[int, int]:
     """
-    Calculate adaptive max bitrate based on video resolution.
+    Calculate adaptive max and min bitrate based on video resolution.
 
     Uses sqrt scaling so higher resolutions get more bitrate with
     diminishing returns, reflecting H.264's compression efficiency.
 
-    Reference: 640x480 (VGA) → 3 Mbps
+    Reference: 1280x720 (720P) → 3 Mbps
     """
     pixels = width * height
     base_pixels = 1280 * 720  # 1280x720 (HD) is the baseline for 3 Mbps
-    base_bitrate = 3000000
-    return int(base_bitrate * math.sqrt(pixels / base_pixels))
+    base_max_bitrate = MAX_BITRATE_DEFAULT
+    base_min_bitrate = MIN_BITRATE
+    return int(base_min_bitrate * math.sqrt(pixels / base_pixels)), int(base_max_bitrate * math.sqrt(pixels / base_pixels))
+
 
 MAX_FRAME_RATE = 30
 PACKET_MAX = 1300
@@ -141,9 +161,62 @@ class H264Encoder(Encoder):
         self.buffer_data = b""
         self.buffer_pts: Optional[int] = None
         self.codec: Optional[VideoCodecContext] = None
+        self.__encoder_name: Optional[str] = None
         self.__target_bitrate = DEFAULT_BITRATE
         self.__width = 0
         self.__height = 0
+
+    def _create_codec(self, width: int, height: int) -> VideoCodecContext:
+        """
+        Create a video codec context, preferring NVIDIA NVENC hardware
+        encoding and falling back to software libx264 if initialization
+        fails (for example when the codec is compiled in but no usable GPU
+        is present). The chosen encoder is remembered so NVENC is only
+        attempted once per encoder instance.
+        """
+        if self.__encoder_name is not None:
+            candidates = (self.__encoder_name,)
+        elif _NVENC_AVAILABLE:
+            candidates = ("h264_nvenc", "libx264")
+        else:
+            candidates = ("libx264",)
+
+        error: Optional[Exception] = None
+        for name in candidates:
+            try:
+                codec = av.CodecContext.create(name, "w")
+                codec.width = width
+                codec.height = height
+                codec.bit_rate = self.target_bitrate
+                codec.pix_fmt = "yuv420p"
+                codec.framerate = fractions.Fraction(MAX_FRAME_RATE, 1)
+                codec.time_base = fractions.Fraction(1, MAX_FRAME_RATE)
+                if name == "h264_nvenc":
+                    codec.options = {
+                        "b_ref_mode": "0",
+                        "delay": "0",
+                        "lookahead": "0",
+                        "threads": "1",
+                        "zerolatency": "1",  # NVENC hardware zero-latency
+                    }
+                else:
+                    codec.options = {
+                        "level": "31",
+                        "tune": "zerolatency",
+                    }
+                codec.profile = "Baseline"
+                codec.open()
+            except Exception as exc:
+                logger.warning("Failed to initialize %s encoder: %s", name, exc)
+                error = exc
+                continue
+
+            self.__encoder_name = name
+            return codec
+
+        if error is not None:
+            raise error
+        raise RuntimeError("no H.264 encoder available")
 
     @staticmethod
     def _packetize_fu_a(data: bytes) -> list[bytes]:
@@ -286,18 +359,7 @@ class H264Encoder(Encoder):
         if self.codec is None:
             self.__width = frame.width
             self.__height = frame.height
-            self.codec = av.CodecContext.create("libx264", "w")
-            self.codec.width = frame.width
-            self.codec.height = frame.height
-            self.codec.bit_rate = self.target_bitrate
-            self.codec.pix_fmt = "yuv420p"
-            self.codec.framerate = fractions.Fraction(MAX_FRAME_RATE, 1)
-            self.codec.time_base = fractions.Fraction(1, MAX_FRAME_RATE)
-            self.codec.options = {
-                "level": "31",
-                "tune": "zerolatency",
-            }
-            self.codec.profile = "Baseline"
+            self.codec = self._create_codec(frame.width, frame.height)
 
         data_to_send = b""
         for package in self.codec.encode(frame):
@@ -330,10 +392,11 @@ class H264Encoder(Encoder):
     @target_bitrate.setter
     def target_bitrate(self, bitrate: int) -> None:
         if self.__width > 0 and self.__height > 0:
-            max_br = get_max_bitrate(self.__width, self.__height)
+            min_br, max_br = get_adaptive_bitrate(self.__width, self.__height)
         else:
+            min_br = MIN_BITRATE
             max_br = MAX_BITRATE_DEFAULT
-        bitrate = max(MIN_BITRATE, min(bitrate, max_br))
+        bitrate = max(min_br, min(bitrate, max_br))
         self.__target_bitrate = bitrate
 
 
