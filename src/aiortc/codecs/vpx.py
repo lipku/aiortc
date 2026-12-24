@@ -1,4 +1,3 @@
-import logging
 import multiprocessing
 import random
 from struct import pack, unpack_from
@@ -12,18 +11,24 @@ from av.video.codeccontext import VideoCodecContext
 
 from ..jitterbuffer import JitterFrame
 from ..mediastreams import VIDEO_TIME_BASE, convert_timebase
-from .base import Decoder, Encoder
-
-logger = logging.getLogger(__name__)
+from .base import Decoder, Encoder, EncoderConfig
 
 DEFAULT_BITRATE = 500000  # 500 kbps
 MIN_BITRATE = 250000  # 250 kbps
 MAX_BITRATE = 1500000  # 1.5 Mbps
 
 MAX_FRAME_RATE = 30
-PACKET_MAX = 1300
 
 DESCRIPTOR_T = TypeVar("DESCRIPTOR_T", bound="VpxPayloadDescriptor")
+
+
+def clamp_bitrate(bitrate: Optional[int]) -> int:
+    """
+    Return the bitrate to encode at, given the target bitrate if any.
+    """
+    if bitrate is None:
+        return DEFAULT_BITRATE
+    return max(MIN_BITRATE, min(bitrate, MAX_BITRATE))
 
 
 def number_of_threads(pixels: int, cpus: int) -> int:
@@ -70,10 +75,7 @@ class VpxPayloadDescriptor:
         if ext_octet:
             data = pack("!BB", (1 << 7) | octet, ext_octet)
             if self.picture_id is not None:
-                if self.picture_id < 128:
-                    data += pack("!B", self.picture_id)
-                else:
-                    data += pack("!H", (1 << 15) | self.picture_id)
+                data += pack("!H", (1 << 15) | self.picture_id)
             if self.tl0picidx is not None:
                 data += pack("!B", self.tl0picidx)
             if self.tid is not None or self.keyidx is not None:
@@ -171,35 +173,30 @@ class Vp8Decoder(Decoder):
         self.codec = CodecContext.create("libvpx", "r")
 
     def decode(self, encoded_frame: JitterFrame) -> list[Frame]:
-        try:
-            packet = Packet(encoded_frame.data)
-            packet.pts = encoded_frame.timestamp
-            packet.time_base = VIDEO_TIME_BASE
-            return cast(list[Frame], self.codec.decode(packet))
-        except av.FFmpegError as e:
-            logger.warning("Vp8Decoder() failed to decode, skipping package: " + str(e))
-            return []
+        packet = Packet(encoded_frame.data)
+        packet.pts = encoded_frame.timestamp
+        packet.time_base = VIDEO_TIME_BASE
+        return cast(list[Frame], self.codec.decode(packet))
 
 
 class Vp8Encoder(Encoder):
     def __init__(self) -> None:
         self.codec: Optional[VideoCodecContext] = None
         self.picture_id = random.randint(0, (1 << 15) - 1)
-        self.__target_bitrate = DEFAULT_BITRATE
 
     def encode(
-        self, frame: Frame, force_keyframe: bool = False
+        self, frame: Frame, *, config: EncoderConfig, force_keyframe: bool = False
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, VideoFrame)
         if frame.format.name != "yuv420p":
             frame = frame.reformat(format="yuv420p")
 
+        target_bitrate = clamp_bitrate(config.target_bitrate)
         if self.codec and (
             frame.width != self.codec.width
             or frame.height != self.codec.height
             # We only adjust bitrate if it changes by over 10%.
-            or abs(self.target_bitrate - self.codec.bit_rate) / self.codec.bit_rate
-            > 0.1
+            or abs(target_bitrate - self.codec.bit_rate) / self.codec.bit_rate > 0.1
         ):
             self.codec = None
 
@@ -211,7 +208,7 @@ class Vp8Encoder(Encoder):
             self.codec = av.CodecContext.create("libvpx", "w")
             self.codec.width = frame.width
             self.codec.height = frame.height
-            self.codec.bit_rate = self.target_bitrate
+            self.codec.bit_rate = target_bitrate
             self.codec.pix_fmt = "yuv420p"
             self.codec.gop_size = 3000  # kf_max_dist
             self.codec.qmin = 2  # rc_min_quantizer
@@ -219,13 +216,13 @@ class Vp8Encoder(Encoder):
             self.codec.options = {
                 # We want rc_buf_sz = 1000 and FFmpeg sets:
                 #   rc_buf_sz =  bufsize * 1000 / bit_rate
-                "bufsize": str(self.__target_bitrate),
+                "bufsize": str(target_bitrate),
                 "cpu-used": "-6",
                 "deadline": "realtime",
                 "lag-in-frames": "0",
                 # Setting minrate = maxrate = bit_rate triggers CBR.
-                "minrate": str(self.target_bitrate),
-                "maxrate": str(self.target_bitrate),
+                "minrate": str(target_bitrate),
+                "maxrate": str(target_bitrate),
                 "noise-sensitivity": "4",
                 "overshoot-pct": "15",
                 "partitions": "0",  # VP8_ONE_TOKENPARTITION
@@ -241,31 +238,34 @@ class Vp8Encoder(Encoder):
             data_to_send += bytes(package)
 
         # Packetize.
-        payloads = self._packetize(data_to_send, self.picture_id)
+        payloads = self._packetize(
+            data_to_send,
+            max_payload_size=config.max_payload_size,
+            picture_id=self.picture_id,
+        )
         timestamp = convert_timebase(frame.pts, frame.time_base, VIDEO_TIME_BASE)
         self.picture_id = (self.picture_id + 1) % (1 << 15)
         return payloads, timestamp
 
-    def pack(self, packet: Packet) -> tuple[list[bytes], int]:
-        payloads = self._packetize(bytes(packet), self.picture_id)
+    def pack(self, packet: Packet, *, config: EncoderConfig) -> tuple[list[bytes], int]:
+        payloads = self._packetize(
+            bytes(packet),
+            max_payload_size=config.max_payload_size,
+            picture_id=self.picture_id,
+        )
         timestamp = convert_timebase(packet.pts, packet.time_base, VIDEO_TIME_BASE)
         self.picture_id = (self.picture_id + 1) % (1 << 15)
         return payloads, timestamp
 
-    @property
-    def target_bitrate(self) -> int:
-        """
-        Target bitrate in bits per second.
-        """
-        return self.__target_bitrate
-
-    @target_bitrate.setter
-    def target_bitrate(self, bitrate: int) -> None:
-        bitrate = max(MIN_BITRATE, min(bitrate, MAX_BITRATE))
-        self.__target_bitrate = bitrate
+    def reset(self) -> None:
+        # Keep the PictureID, which MUST increase by 1 for each frame
+        # (RFC 7741 section 4.2).
+        self.codec = None
 
     @classmethod
-    def _packetize(cls, buffer: bytes, picture_id: int) -> list[bytes]:
+    def _packetize(
+        cls, buffer: bytes, *, max_payload_size: int, picture_id: int
+    ) -> list[bytes]:
         payloads = []
         descr = VpxPayloadDescriptor(
             partition_start=1, partition_id=0, picture_id=picture_id
@@ -274,7 +274,7 @@ class Vp8Encoder(Encoder):
         pos = 0
         while pos < length:
             descr_bytes = bytes(descr)
-            size = min(length - pos, PACKET_MAX - len(descr_bytes))
+            size = min(length - pos, max_payload_size - len(descr_bytes))
             payloads.append(descr_bytes + buffer[pos : pos + size])
             descr.partition_start = 0
             pos += size
@@ -284,3 +284,8 @@ class Vp8Encoder(Encoder):
 def vp8_depayload(payload: bytes) -> bytes:
     descriptor, data = VpxPayloadDescriptor.parse(payload)
     return data
+
+
+def vp8_is_keyframe(data: bytes) -> bool:
+    # Inverted key frame flag and start code (RFC 6386 sections 9.1 and 19.1).
+    return len(data) >= 6 and not data[0] & 1 and data[3:6] == b"\x9d\x01\x2a"

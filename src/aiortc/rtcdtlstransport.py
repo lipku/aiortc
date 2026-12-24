@@ -4,6 +4,7 @@ import datetime
 import enum
 import logging
 import os
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Optional, Protocol, Type, TypeVar, Union
@@ -14,10 +15,10 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from OpenSSL import SSL
-from pyee.asyncio import AsyncIOEventEmitter
 from pylibsrtp import Policy, Session
 
 from . import clock, rtp
+from .eventemitter import EventEmitter
 from .rtcicetransport import RTCIceTransport
 from .rtcrtpparameters import RTCRtpReceiveParameters, RTCRtpSendParameters
 from .rtp import (
@@ -28,6 +29,7 @@ from .rtp import (
     RtcpRrPacket,
     RtcpRtpfbPacket,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     is_rtcp,
 )
@@ -38,6 +40,10 @@ K = TypeVar("K")
 V = TypeVar("V")
 
 logger = logging.getLogger(__name__)
+
+# The maximum size of a DTLS or SRTP datagram, a safe path MTU which avoids IP
+# fragmentation (RFC 8261 section 5, RFC 8085 section 3.2).
+MAX_DATAGRAM_LENGTH = 1200
 
 # Mapping of supported `RTCDtlsFingerprint` algorithms to the
 # corresponding argument for `x509.Certificate.fingerprint`.
@@ -54,6 +60,7 @@ class SRTPProtectionProfile:
     openssl_profile: bytes
     key_length: int
     salt_length: int
+    tag_length: int
 
     def get_key_and_salt(self, src: bytes, idx: int) -> bytes:
         key_start = idx * self.key_length
@@ -69,18 +76,21 @@ SRTP_AEAD_AES_256_GCM = SRTPProtectionProfile(
     openssl_profile=b"SRTP_AEAD_AES_256_GCM",
     key_length=32,
     salt_length=12,
+    tag_length=16,
 )
 SRTP_AEAD_AES_128_GCM = SRTPProtectionProfile(
     libsrtp_profile=Policy.SRTP_PROFILE_AEAD_AES_128_GCM,
     openssl_profile=b"SRTP_AEAD_AES_128_GCM",
     key_length=16,
     salt_length=12,
+    tag_length=16,
 )
 SRTP_AES128_CM_SHA1_80 = SRTPProtectionProfile(
     libsrtp_profile=Policy.SRTP_PROFILE_AES128_CM_SHA1_80,
     openssl_profile=b"SRTP_AES128_CM_SHA1_80",
     key_length=16,
     salt_length=14,
+    tag_length=10,
 )
 
 # AES-GCM may not be available depending on how libsrtp2 was built.
@@ -103,6 +113,28 @@ def certificate_digest(certificate: x509.Certificate, algorithm: str) -> str:
     return ":".join(hexstring[x : x + 2] for x in range(0, len(hexstring), 2))
 
 
+def dtls_record_length(data: bytes, pos: int) -> int:
+    """
+    Return the length of the DTLS record which starts at `pos`, including
+    its header.
+    """
+    first_byte = data[pos]
+    if first_byte & 0xE0 != 0x20:
+        # DTLSPlaintext and DTLS 1.2 records have a 13 byte header which
+        # ends with the length (RFC 9147 section 4).
+        header_length = 13
+    elif first_byte & 0x14 == 0x04:
+        # DTLSCiphertext has an 8 or 16 bit sequence number, here followed
+        # by the length (RFC 9147 section 4).
+        header_length = 5 if first_byte & 0x08 else 4
+    else:
+        # A record without a length runs to the end of the datagram
+        # (RFC 9147 section 4.3).
+        return len(data) - pos
+    length = int.from_bytes(data[pos + header_length - 2 : pos + header_length], "big")
+    return header_length + length
+
+
 def generate_certificate(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
     name = x509.Name(
         [
@@ -123,6 +155,27 @@ def generate_certificate(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
         .not_valid_after(now + datetime.timedelta(days=30))
     )
     return builder.sign(key, hashes.SHA256(), default_backend())
+
+
+def pack_dtls_records(data: bytes) -> list[bytes]:
+    """
+    Pack consecutive DTLS records into datagrams.
+
+    Records are never split, and a datagram only exceeds
+    `MAX_DATAGRAM_LENGTH` if a single record does.
+    """
+    datagrams: list[bytes] = []
+    start = 0
+    pos = 0
+    while pos < len(data):
+        end = pos + dtls_record_length(data, pos)
+        if end - start > MAX_DATAGRAM_LENGTH and pos > start:
+            datagrams.append(data[start:pos])
+            start = pos
+        pos = end
+    if start < len(data):
+        datagrams.append(data[start:])
+    return datagrams
 
 
 class State(enum.Enum):
@@ -195,13 +248,15 @@ class RTCCertificate:
         self, srtp_profiles: list[SRTPProtectionProfile]
     ) -> SSL.Context:
         ctx = SSL.Context(SSL.DTLS_METHOD)
+        # A memory BIO cannot report the MTU, so keep the one we set instead.
+        ctx.set_options(SSL.OP_NO_QUERY_MTU | SSL.OP_NO_TICKET)
         ctx.set_verify(
             SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *args: True
         )
         ctx.use_certificate(self._cert)
         ctx.use_privatekey(self._key)
         ctx.set_cipher_list(
-            b"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA"
+            b"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384"
         )
         ctx.set_tlsext_use_srtp(b":".join(x.openssl_profile for x in srtp_profiles))
 
@@ -224,6 +279,7 @@ class RTCDtlsParameters:
 
 class DataReceiver(Protocol):
     async def _handle_data(self, data: bytes) -> None: ...
+    def _handle_disconnect(self) -> None: ...
 
 
 class RtpReceiver(Protocol):
@@ -252,6 +308,7 @@ class RtpRouter:
         self.senders: dict[int, RtpSender] = {}
         self.mid_table: dict[str, RtpReceiver] = {}
         self.ssrc_table: dict[int, RtpReceiver] = {}
+        self.learned_ssrc_table: dict[int, RtpReceiver] = {}
         self.payload_type_table: dict[int, set[RtpReceiver]] = {}
 
     def register_receiver(
@@ -261,6 +318,10 @@ class RtpRouter:
         payload_types: list[int],
         mid: Optional[str] = None,
     ) -> None:
+        # Replace any previous configuration, but keep the SSRCs learned from
+        # payload types, which are not remapped (RFC 9143 section 9.2).
+        self.__discard_configuration(receiver)
+
         self.receivers.add(receiver)
         if mid is not None:
             self.mid_table[mid] = receiver
@@ -283,10 +344,12 @@ class RtpRouter:
 
         # route to RTP receiver
         if isinstance(packet, RtcpSrPacket):
-            add_recipient(self.ssrc_table.get(packet.ssrc))
+            add_recipient(self.__get_ssrc_receiver(packet.ssrc))
         elif isinstance(packet, RtcpByePacket):
             for source in packet.sources:
-                add_recipient(self.ssrc_table.get(source))
+                add_recipient(self.__get_ssrc_receiver(source))
+        elif isinstance(packet, RtcpXrPacket) and packet.dlrr:
+            add_recipient(self.__get_ssrc_receiver(packet.ssrc))
 
         # route to RTP sender
         if isinstance(packet, (RtcpRrPacket, RtcpSrPacket)):
@@ -302,11 +365,14 @@ class RtpRouter:
                         add_recipient(self.senders.get(ssrc))
                 except ValueError:
                     pass
+        elif isinstance(packet, RtcpXrPacket) and packet.ntp_timestamp is not None:
+            # The packet does not name the streams its originator receives.
+            recipients.update(self.senders.values())
 
         return recipients
 
     def route_rtp(self, packet: RtpPacket) -> Optional[RtpReceiver]:
-        ssrc_receiver = self.ssrc_table.get(packet.ssrc)
+        ssrc_receiver = self.__get_ssrc_receiver(packet.ssrc)
         pt_receivers = self.payload_type_table.get(packet.payload_type, set())
 
         # the SSRC and payload type are known and match
@@ -316,7 +382,7 @@ class RtpRouter:
         # the SSRC is unknown but the payload type matches, update the SSRC table
         if ssrc_receiver is None and len(pt_receivers) == 1:
             pt_receiver = list(pt_receivers)[0]
-            self.ssrc_table[packet.ssrc] = pt_receiver
+            self.learned_ssrc_table[packet.ssrc] = pt_receiver
             return pt_receiver
 
         # discard the packet
@@ -324,10 +390,8 @@ class RtpRouter:
 
     def unregister_receiver(self, receiver: RtpReceiver) -> None:
         self.receivers.discard(receiver)
-        self.__discard(self.mid_table, receiver)
-        self.__discard(self.ssrc_table, receiver)
-        for pt, receivers in self.payload_type_table.items():
-            receivers.discard(receiver)
+        self.__discard(self.learned_ssrc_table, receiver)
+        self.__discard_configuration(receiver)
 
     def unregister_sender(self, sender: RtpSender) -> None:
         self.__discard(self.senders, sender)
@@ -337,8 +401,21 @@ class RtpRouter:
             if v == value:
                 d.pop(k)
 
+    def __discard_configuration(self, receiver: RtpReceiver) -> None:
+        self.__discard(self.mid_table, receiver)
+        self.__discard(self.ssrc_table, receiver)
+        for receivers in self.payload_type_table.values():
+            receivers.discard(receiver)
 
-class RTCDtlsTransport(AsyncIOEventEmitter):
+    def __get_ssrc_receiver(self, ssrc: int) -> Optional[RtpReceiver]:
+        # The SSRCs signalled in the SDP take precedence over learned ones.
+        receiver = self.ssrc_table.get(ssrc)
+        if receiver is None:
+            receiver = self.learned_ssrc_table.get(ssrc)
+        return receiver
+
+
+class RTCDtlsTransport(EventEmitter):
     """
     The :class:`RTCDtlsTransport` object includes information relating to
     Datagram Transport Layer Security (DTLS) transport.
@@ -364,6 +441,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         self._stats_id = "transport_" + str(id(self))
         self._task: Optional[asyncio.Future[None]] = None
         self._transport = transport
+        self.__handshake_done = False
 
         # counters
         self.__rx_bytes = 0
@@ -374,6 +452,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         # SRTP
         self._rx_srtp: Session = None
         self._tx_srtp: Session = None
+        self.__srtp_tag_length = 0
 
         # SSL
         self._srtp_profiles = SRTP_PROFILES
@@ -492,6 +571,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         tx_policy.allow_repeat_tx = True
         tx_policy.window_size = 1024
         self._tx_srtp = Session(tx_policy)
+        self.__srtp_tag_length = srtp_profile.tag_length
 
     async def start(self, remoteParameters: RTCDtlsParameters) -> None:
         """
@@ -519,6 +599,8 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 srtp_profiles=self._srtp_profiles
             )
         )
+        # Size records to fit the path MTU (RFC 6347 section 4.1.1).
+        self._ssl.set_ciphertext_mtu(MAX_DATAGRAM_LENGTH)
         if self._role == "server":
             self._ssl.set_accept_state()
         else:
@@ -577,8 +659,11 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
             raise exc
         finally:
             self._set_state(State.CLOSED)
+            if self._data_receiver:
+                self._data_receiver._handle_disconnect()
 
     def _get_stats(self) -> RTCStatsReport:
+        ice_report, selectedCandidatePairId = self.transport._get_stats(self._stats_id)
         report = RTCStatsReport()
         report.add(
             RTCTransportStats(
@@ -593,8 +678,10 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 bytesReceived=self.__rx_bytes,
                 iceRole=self.transport.role,
                 dtlsState=self.state,
+                selectedCandidatePairId=selectedCandidatePairId,
             )
         )
+        report.update(ice_report)
         return report
 
     async def _handle_rtcp_data(self, data: bytes) -> None:
@@ -621,11 +708,21 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         if receiver is not None:
             await receiver._handle_rtp_packet(packet, arrival_time_ms=arrival_time_ms)
 
+    @property
+    def _max_rtp_length(self) -> int:
+        """
+        The maximum size of an RTP packet, before it is encrypted.
+        """
+        return MAX_DATAGRAM_LENGTH - self.__srtp_tag_length
+
     async def _recv_next(self) -> None:
-        # get timeout
+        # get timeout, with DTLS 1.3 the last flight may need to be
+        # retransmitted after the handshake has completed
         timeout = None
-        if not self.encrypted:
+        if not self.__handshake_done:
             timeout = self._ssl.DTLSv1_get_timeout()
+            if timeout is None and self.encrypted:
+                self.__handshake_done = True
 
         # receive next datagram
         if timeout is not None:
@@ -660,7 +757,7 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
                 await self._data_receiver._handle_data(data)
         elif first_byte > 127 and first_byte < 192 and self._rx_srtp:
             # SRTP / SRTCP
-            arrival_time_ms = clock.current_ms()
+            arrival_time_ms = int(time.monotonic() * 1000)
             try:
                 if is_rtcp(data):
                     data = self._rx_srtp.unprotect_rtcp(data)
@@ -738,13 +835,17 @@ class RTCDtlsTransport(AsyncIOEventEmitter):
         """
         Flush outgoing data which OpenSSL put in our BIO to the transport.
         """
+        data = b""
         try:
-            data = self._ssl.bio_read(1500)
+            while True:
+                data += self._ssl.bio_read(1500)
         except SSL.Error:
-            data = b""
-        if data:
-            await self.transport._send(data)
-            self.__tx_bytes += len(data)
+            pass
+
+        # Records MUST NOT span datagrams (RFC 9147 section 4.3).
+        for datagram in pack_dtls_records(data):
+            await self.transport._send(datagram)
+            self.__tx_bytes += len(datagram)
             self.__tx_packets += 1
 
     def __log_debug(self, msg: str, *args: object) -> None:

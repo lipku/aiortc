@@ -2,7 +2,7 @@ from aiortc.codecs import G722_CODEC, get_decoder, get_encoder
 from aiortc.codecs.g722 import G722Decoder, G722Encoder
 from aiortc.jitterbuffer import JitterFrame
 
-from .codecs import CodecTestCase
+from .codecs import ENCODER_CONFIG, CodecTestCase
 
 # silence
 G722_PAYLOAD = b"\xfa" * 160
@@ -32,7 +32,7 @@ class G722Test(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="mono", sample_rate=16000, count=10
         ):
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(len(payloads), 1)
             self.assertEqual(len(payloads[0]), 160)
             self.assertEqual(timestamp, frame.pts // 2)
@@ -44,7 +44,7 @@ class G722Test(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="stereo", sample_rate=16000, count=10
         ):
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(len(payloads), 1)
             self.assertEqual(len(payloads[0]), 160)
             self.assertEqual(timestamp, frame.pts // 2)
@@ -54,7 +54,7 @@ class G722Test(CodecTestCase):
         self.assertIsInstance(encoder, G722Encoder)
 
         output = [
-            encoder.encode(frame)
+            encoder.encode(frame, config=ENCODER_CONFIG)
             for frame in self.create_audio_frames(
                 layout="stereo", sample_rate=48000, count=10
             )
@@ -80,9 +80,35 @@ class G722Test(CodecTestCase):
         self.assertTrue(isinstance(encoder, G722Encoder))
 
         packet = self.create_packet(payload=G722_PAYLOAD, pts=1)
-        payloads, timestamp = encoder.pack(packet)
+        payloads, timestamp = encoder.pack(packet, config=ENCODER_CONFIG)
         self.assertEqual(payloads, [G722_PAYLOAD])
         self.assertEqual(timestamp, 8)
+
+    def test_encoder_reset(self) -> None:
+        encoder = get_encoder(G722_CODEC)
+        self.assertIsInstance(encoder, G722Encoder)
+
+        for frame in self.create_audio_frames(
+            layout="mono", sample_rate=16000, count=2
+        ):
+            encoder.encode(frame, config=ENCODER_CONFIG)
+
+        # After a reset, frames in another format are encoded from scratch.
+        encoder.reset()
+        output = [
+            encoder.encode(frame, config=ENCODER_CONFIG)
+            for frame in self.create_audio_frames(
+                layout="stereo", sample_rate=48000, count=3
+            )
+        ]
+        self.assertEqual(
+            [([len(p) for p in payloads], timestamp) for payloads, timestamp in output],
+            [
+                ([], None),  # No output due to buffering.
+                ([160], 0),
+                ([160], 160),
+            ],
+        )
 
     def test_roundtrip(self) -> None:
         self.roundtrip_audio(G722_CODEC, layout="mono", sample_rate=16000)

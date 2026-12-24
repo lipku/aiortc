@@ -4,7 +4,7 @@ from aiortc.codecs import PCMA_CODEC, PCMU_CODEC, get_decoder, get_encoder
 from aiortc.codecs.g711 import PcmaDecoder, PcmaEncoder, PcmuDecoder, PcmuEncoder
 from aiortc.jitterbuffer import JitterFrame
 
-from .codecs import CodecTestCase
+from .codecs import ENCODER_CONFIG, CodecTestCase
 
 # silence
 PCMA_PAYLOAD = b"\xd5" * 160
@@ -35,7 +35,7 @@ class PcmaTest(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="mono", sample_rate=8000, count=10
         ):
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(payloads, [PCMA_PAYLOAD])
             self.assertEqual(timestamp, frame.pts)
 
@@ -46,7 +46,7 @@ class PcmaTest(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="stereo", sample_rate=8000, count=10
         ):
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(payloads, [PCMA_PAYLOAD])
             self.assertEqual(timestamp, frame.pts)
 
@@ -55,7 +55,7 @@ class PcmaTest(CodecTestCase):
         self.assertIsInstance(encoder, PcmaEncoder)
 
         output = [
-            encoder.encode(frame)
+            encoder.encode(frame, config=ENCODER_CONFIG)
             for frame in self.create_audio_frames(
                 layout="stereo", sample_rate=48000, count=10
             )
@@ -81,7 +81,7 @@ class PcmaTest(CodecTestCase):
         self.assertTrue(isinstance(encoder, PcmaEncoder))
 
         packet = self.create_packet(payload=PCMA_PAYLOAD, pts=1)
-        payloads, timestamp = encoder.pack(packet)
+        payloads, timestamp = encoder.pack(packet, config=ENCODER_CONFIG)
         self.assertEqual(payloads, [PCMA_PAYLOAD])
         self.assertEqual(timestamp, 8)
 
@@ -116,7 +116,7 @@ class PcmuTest(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="mono", sample_rate=8000, count=10
         ):
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(payloads, [PCMU_PAYLOAD])
             self.assertEqual(timestamp, frame.pts)
 
@@ -127,7 +127,7 @@ class PcmuTest(CodecTestCase):
         for frame in self.create_audio_frames(
             layout="stereo", sample_rate=8000, count=10
         ):
-            payloads, timestamp = encoder.encode(frame)
+            payloads, timestamp = encoder.encode(frame, config=ENCODER_CONFIG)
             self.assertEqual(payloads, [PCMU_PAYLOAD])
             self.assertEqual(timestamp, frame.pts)
 
@@ -136,7 +136,7 @@ class PcmuTest(CodecTestCase):
         self.assertIsInstance(encoder, PcmuEncoder)
 
         output = [
-            encoder.encode(frame)
+            encoder.encode(frame, config=ENCODER_CONFIG)
             for frame in self.create_audio_frames(
                 layout="stereo", sample_rate=48000, count=10
             )
@@ -154,6 +154,30 @@ class PcmuTest(CodecTestCase):
                 ([PCMU_PAYLOAD], 960),
                 ([PCMU_PAYLOAD], 1120),
                 ([PCMU_PAYLOAD], 1280),
+            ],
+        )
+
+    def test_encoder_reset(self) -> None:
+        encoder = get_encoder(PCMU_CODEC)
+        self.assertIsInstance(encoder, PcmuEncoder)
+
+        for frame in self.create_audio_frames(layout="mono", sample_rate=8000, count=2):
+            encoder.encode(frame, config=ENCODER_CONFIG)
+
+        # After a reset, frames in another format are encoded from scratch.
+        encoder.reset()
+        output = [
+            encoder.encode(frame, config=ENCODER_CONFIG)
+            for frame in self.create_audio_frames(
+                layout="stereo", sample_rate=48000, count=3
+            )
+        ]
+        self.assertEqual(
+            output,
+            [
+                ([], None),  # No output due to buffering
+                ([PCMU_PAYLOAD], 0),
+                ([PCMU_PAYLOAD], 160),
             ],
         )
 

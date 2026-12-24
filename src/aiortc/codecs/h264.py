@@ -1,5 +1,4 @@
 import fractions
-import logging
 import math
 from collections.abc import Iterable, Iterator, Sequence
 from itertools import tee
@@ -13,53 +12,16 @@ from av.video.codeccontext import VideoCodecContext
 
 from ..jitterbuffer import JitterFrame
 from ..mediastreams import VIDEO_TIME_BASE, convert_timebase
-from .base import Decoder, Encoder
+from .base import Decoder, Encoder, EncoderConfig
 
-logger = logging.getLogger(__name__)
-
-
-def _has_nvenc() -> bool:
-    """
-    Return whether the h264_nvenc encoder is compiled into FFmpeg.
-
-    Note that even when the codec is available, initializing it can still
-    fail at runtime (for example when no NVIDIA GPU is present); that case
-    is handled by falling back to libx264 when creating the codec.
-    """
-    try:
-        av.Codec("h264_nvenc", "w")
-    except ValueError:
-        return False
-    return True
-
-
-_NVENC_AVAILABLE = _has_nvenc()
-
-DEFAULT_BITRATE = 2000000  # 2 Mbps
-MIN_BITRATE = 1000000  # 1 Mbps
-MAX_BITRATE_DEFAULT = 3000000  # 3 Mbps (fallback when resolution unknown)
-
-
-def get_adaptive_bitrate(width: int, height: int) -> tuple[int, int]:
-    """
-    Calculate adaptive max and min bitrate based on video resolution.
-
-    Uses sqrt scaling so higher resolutions get more bitrate with
-    diminishing returns, reflecting H.264's compression efficiency.
-
-    Reference: 1280x720 (720P) → 3 Mbps
-    """
-    pixels = width * height
-    base_pixels = 1280 * 720  # 1280x720 (HD) is the baseline for 3 Mbps
-    base_max_bitrate = MAX_BITRATE_DEFAULT
-    base_min_bitrate = MIN_BITRATE
-    return int(base_min_bitrate * math.sqrt(pixels / base_pixels)), int(base_max_bitrate * math.sqrt(pixels / base_pixels))
-
+DEFAULT_BITRATE = 1000000  # 1 Mbps
+MIN_BITRATE = 500000  # 500 kbps
+MAX_BITRATE = 3000000  # 3 Mbps
 
 MAX_FRAME_RATE = 30
-PACKET_MAX = 1300
 
 NAL_TYPE_FU_A = 28
+NAL_TYPE_IDR = 5
 NAL_TYPE_STAP_A = 24
 
 NAL_HEADER_SIZE = 1
@@ -69,6 +31,15 @@ STAP_A_HEADER_SIZE = NAL_HEADER_SIZE + LENGTH_FIELD_SIZE
 
 DESCRIPTOR_T = TypeVar("DESCRIPTOR_T", bound="H264PayloadDescriptor")
 T = TypeVar("T")
+
+
+def clamp_bitrate(bitrate: Optional[int]) -> int:
+    """
+    Return the bitrate to encode at, given the target bitrate if any.
+    """
+    if bitrate is None:
+        return DEFAULT_BITRATE
+    return max(MIN_BITRATE, min(bitrate, MAX_BITRATE))
 
 
 def pairwise(iterable: Sequence[T]) -> Iterator[tuple[T, T]]:
@@ -144,16 +115,10 @@ class H264Decoder(Decoder):
         self.codec = av.CodecContext.create("h264", "r")
 
     def decode(self, encoded_frame: JitterFrame) -> list[Frame]:
-        try:
-            packet = av.Packet(encoded_frame.data)
-            packet.pts = encoded_frame.timestamp
-            packet.time_base = VIDEO_TIME_BASE
-            return cast(list[Frame], self.codec.decode(packet))
-        except av.FFmpegError as e:
-            logger.warning(
-                "H264Decoder() failed to decode, skipping package: " + str(e)
-            )
-            return []
+        packet = av.Packet(encoded_frame.data)
+        packet.pts = encoded_frame.timestamp
+        packet.time_base = VIDEO_TIME_BASE
+        return cast(list[Frame], self.codec.decode(packet))
 
 
 class H264Encoder(Encoder):
@@ -161,66 +126,10 @@ class H264Encoder(Encoder):
         self.buffer_data = b""
         self.buffer_pts: Optional[int] = None
         self.codec: Optional[VideoCodecContext] = None
-        self.__encoder_name: Optional[str] = None
-        self.__target_bitrate = DEFAULT_BITRATE
-        self.__width = 0
-        self.__height = 0
-
-    def _create_codec(self, width: int, height: int) -> VideoCodecContext:
-        """
-        Create a video codec context, preferring NVIDIA NVENC hardware
-        encoding and falling back to software libx264 if initialization
-        fails (for example when the codec is compiled in but no usable GPU
-        is present). The chosen encoder is remembered so NVENC is only
-        attempted once per encoder instance.
-        """
-        if self.__encoder_name is not None:
-            candidates = (self.__encoder_name,)
-        elif _NVENC_AVAILABLE:
-            candidates = ("h264_nvenc", "libx264")
-        else:
-            candidates = ("libx264",)
-
-        error: Optional[Exception] = None
-        for name in candidates:
-            try:
-                codec = av.CodecContext.create(name, "w")
-                codec.width = width
-                codec.height = height
-                codec.bit_rate = self.target_bitrate
-                codec.pix_fmt = "yuv420p"
-                codec.framerate = fractions.Fraction(MAX_FRAME_RATE, 1)
-                codec.time_base = fractions.Fraction(1, MAX_FRAME_RATE)
-                if name == "h264_nvenc":
-                    codec.options = {
-                        "b_ref_mode": "0",
-                        "delay": "0",
-                        "lookahead": "0",
-                        "threads": "1",
-                        "zerolatency": "1",  # NVENC hardware zero-latency
-                    }
-                else:
-                    codec.options = {
-                        "level": "31",
-                        "tune": "zerolatency",
-                    }
-                codec.profile = "Baseline"
-                codec.open()
-            except Exception as exc:
-                logger.warning("Failed to initialize %s encoder: %s", name, exc)
-                error = exc
-                continue
-
-            self.__encoder_name = name
-            return codec
-
-        if error is not None:
-            raise error
-        raise RuntimeError("no H.264 encoder available")
 
     @staticmethod
-    def _packetize_fu_a(data: bytes) -> list[bytes]:
-        available_size = PACKET_MAX - FU_A_HEADER_SIZE
+    def _packetize_fu_a(data: bytes, *, max_payload_size: int) -> list[bytes]:
+        available_size = max_payload_size - FU_A_HEADER_SIZE
         payload_size = len(data) - NAL_HEADER_SIZE
         num_packets = math.ceil(payload_size / available_size)
         num_larger_packets = payload_size % num_packets
@@ -259,10 +168,10 @@ class H264Encoder(Encoder):
 
     @staticmethod
     def _packetize_stap_a(
-        data: bytes, packages_iterator: Iterator[bytes]
+        data: bytes, *, max_payload_size: int, packages_iterator: Iterator[bytes]
     ) -> tuple[bytes, bytes]:
         counter = 0
-        available_size = PACKET_MAX - STAP_A_HEADER_SIZE
+        available_size = max_payload_size - STAP_A_HEADER_SIZE
 
         stap_header = NAL_TYPE_STAP_A | (data[0] & 0xE0)
 
@@ -320,46 +229,60 @@ class H264Encoder(Encoder):
                 yield buf[nal_start:i]
 
     @classmethod
-    def _packetize(cls, packages: Iterable[bytes]) -> list[bytes]:
+    def _packetize(
+        cls, packages: Iterable[bytes], *, max_payload_size: int
+    ) -> list[bytes]:
         packetized_packages = []
 
         packages_iterator = iter(packages)
         package = next(packages_iterator, None)
         while package is not None:
-            if len(package) > PACKET_MAX:
-                packetized_packages.extend(cls._packetize_fu_a(package))
+            if len(package) > max_payload_size:
+                packetized_packages.extend(
+                    cls._packetize_fu_a(package, max_payload_size=max_payload_size)
+                )
                 package = next(packages_iterator, None)
             else:
-                packetized, package = cls._packetize_stap_a(package, packages_iterator)
+                packetized, package = cls._packetize_stap_a(
+                    package,
+                    max_payload_size=max_payload_size,
+                    packages_iterator=packages_iterator,
+                )
                 packetized_packages.append(packetized)
 
         return packetized_packages
 
     def _encode_frame(
-        self, frame: av.VideoFrame, force_keyframe: bool
+        self, frame: av.VideoFrame, *, force_keyframe: bool, target_bitrate: int
     ) -> Iterator[bytes]:
         if self.codec and (
             frame.width != self.codec.width
             or frame.height != self.codec.height
-            # we only adjust bitrate if it changes by over 10%
-            or abs(self.target_bitrate - self.codec.bit_rate) / self.codec.bit_rate
-            > 0.1
+            # We only adjust bitrate if it changes by over 10%.
+            or abs(target_bitrate - self.codec.bit_rate) / self.codec.bit_rate > 0.1
         ):
-            self.buffer_data = b""
-            self.buffer_pts = None
-            self.codec = None
+            self.reset()
 
         if force_keyframe:
-            # force a complete image
+            # Force a complete image.
             frame.pict_type = av.video.frame.PictureType.I
         else:
-            # reset the picture type, otherwise no B-frames are produced
+            # Reset the picture type, otherwise no B-frames are produced.
             frame.pict_type = av.video.frame.PictureType.NONE
 
         if self.codec is None:
-            self.__width = frame.width
-            self.__height = frame.height
-            self.codec = self._create_codec(frame.width, frame.height)
+            self.codec = av.CodecContext.create("libx264", "w")
+            self.codec.width = frame.width
+            self.codec.height = frame.height
+            self.codec.bit_rate = target_bitrate
+            self.codec.pix_fmt = "yuv420p"
+            self.codec.framerate = fractions.Fraction(MAX_FRAME_RATE, 1)
+            self.codec.time_base = fractions.Fraction(1, MAX_FRAME_RATE)
+            self.codec.options = {
+                "level": "31",
+                "tune": "zerolatency",
+            }
+            self.codec.profile = "Baseline"
 
         data_to_send = b""
         for package in self.codec.encode(frame):
@@ -369,37 +292,38 @@ class H264Encoder(Encoder):
             yield from self._split_bitstream(data_to_send)
 
     def encode(
-        self, frame: Frame, force_keyframe: bool = False
+        self, frame: Frame, *, config: EncoderConfig, force_keyframe: bool = False
     ) -> tuple[list[bytes], int]:
         assert isinstance(frame, av.VideoFrame)
-        packages = self._encode_frame(frame, force_keyframe)
+        packages = self._encode_frame(
+            frame,
+            force_keyframe=force_keyframe,
+            target_bitrate=clamp_bitrate(config.target_bitrate),
+        )
         timestamp = convert_timebase(frame.pts, frame.time_base, VIDEO_TIME_BASE)
-        return self._packetize(packages), timestamp
+        payloads = self._packetize(packages, max_payload_size=config.max_payload_size)
+        return payloads, timestamp
 
-    def pack(self, packet: Packet) -> tuple[list[bytes], int]:
+    def pack(self, packet: Packet, *, config: EncoderConfig) -> tuple[list[bytes], int]:
         assert isinstance(packet, av.Packet)
         packages = self._split_bitstream(bytes(packet))
         timestamp = convert_timebase(packet.pts, packet.time_base, VIDEO_TIME_BASE)
-        return self._packetize(packages), timestamp
+        payloads = self._packetize(packages, max_payload_size=config.max_payload_size)
+        return payloads, timestamp
 
-    @property
-    def target_bitrate(self) -> int:
-        """
-        Target bitrate in bits per second.
-        """
-        return self.__target_bitrate
-
-    @target_bitrate.setter
-    def target_bitrate(self, bitrate: int) -> None:
-        if self.__width > 0 and self.__height > 0:
-            min_br, max_br = get_adaptive_bitrate(self.__width, self.__height)
-        else:
-            min_br = MIN_BITRATE
-            max_br = MAX_BITRATE_DEFAULT
-        bitrate = max(min_br, min(bitrate, max_br))
-        self.__target_bitrate = bitrate
+    def reset(self) -> None:
+        self.buffer_data = b""
+        self.buffer_pts = None
+        self.codec = None
 
 
 def h264_depayload(payload: bytes) -> bytes:
     descriptor, data = H264PayloadDescriptor.parse(payload)
     return data
+
+
+def h264_is_keyframe(data: bytes) -> bool:
+    return any(
+        nalu and nalu[0] & 0x1F == NAL_TYPE_IDR
+        for nalu in data.split(bytes([0, 0, 0, 1]))
+    )

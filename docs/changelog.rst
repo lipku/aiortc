@@ -3,6 +3,217 @@ Changelog
 
 .. currentmodule:: aiortc
 
+1.18.0
+------
+
+Peer connection
+...............
+
+ * Report exceptions raised by event handlers to the event loop instead of
+   raising them, as they could close the DTLS transport or leave
+   :meth:`RTCPeerConnection.close` unfinished.
+ * Raise an `InvalidStateError` from :meth:`RTCPeerConnection.addIceCandidate`
+   and :meth:`RTCPeerConnection.createDataChannel` on a closed connection.
+
+SDP
+...
+
+ * Reject re-offers which duplicate a MID or change the media type of an "m="
+   section.
+ * Reject MIDs longer than 255 bytes, and ignore header extensions whose ID
+   cannot be used in an RTP packet, instead of silently not sending media.
+
+RTP
+...
+
+ * Limit video SRTP datagrams to 1200 bytes, to fit the minimum IPv6 MTU.
+ * Hold video frames back until a keyframe after a loss, instead of decoding
+   corrupted video, and send at most one Picture Loss Indication (PLI) every
+   200 ms.
+ * Repeat NACKs and PLIs on a timer, and give up on a missing video packet
+   after one second even if the sender falls silent, so that a lost NACK or
+   retransmission no longer freezes video until the next keyframe.
+
+Data channels
+.............
+
+ * Fire `statechange` events on :class:`RTCSctpTransport`, which now starts in
+   the "connecting" state and becomes "closed" when a shutdown is received or
+   the DTLS transport closes.
+ * Close all data channels when the connection goes away, including those
+   which are still connecting.
+ * Fix data channels with non-ASCII labels or protocols, and reject labels and
+   protocols longer than 65535 bytes.
+ * Fix SCTP state handling bugs found by fuzzing, which could stop the DTLS
+   transport or shrink the receive window for good.
+
+Statistics
+..........
+
+ * Measure the round-trip time of received media with RTCP XR, and add
+   `roundTripTime`, `totalRoundTripTime` and `roundTripTimeMeasurements` to
+   :class:`RTCRemoteOutboundRtpStreamStats`.
+
+Media
+.....
+
+ * Add :attr:`MediaStreamTrack.contentHint`. A "music" hint makes the Opus
+   encoder use its "audio" application, which does not distort music.
+
+1.17.2
+------
+
+RTP
+...
+
+ * Limit RTP retransmissions to the number of packets sent, so that a peer can
+   no longer make :class:`RTCRtpSender` retransmit thousands of packets with a
+   single NACK.
+
+1.17.1
+------
+
+DTLS
+....
+
+ * Fix DTLS handshakes with `cryptography` 51, whose OpenSSL 4.1 negotiates
+   DTLS 1.3 with a post-quantum key exchange.
+ * Send DTLS handshake messages as whole records, in datagrams of at most 1200
+   bytes, which also fixes handshakes with large certificates.
+
+1.17.0
+------
+
+Peer connection
+...............
+
+ * Apply new codecs and SSRCs when a session is renegotiated, for both sending
+   and receiving.
+ * Handle rejected "m=" sections, so that a transceiver stopped by either end no
+   longer prevents renegotiation, and do not reuse a stopped transceiver in
+   :meth:`RTCPeerConnection.addTrack`.
+ * Fix two BUNDLE bugs which made connectivity checks use the wrong candidates,
+   or left media on a stopped transport.
+ * Fix an `IndexError` in the background when applying a session description.
+
+SDP
+...
+
+ * Take the codecs and their order of preference from the "m=" line, match RTX
+   codecs wherever they are listed, and receive RTP with the payload types from
+   the local description.
+ * Raise a `ValueError` for malformed SDP, instead of various other exceptions.
+ * Accept "a=extmap" attributes with extension attributes, spaces between
+   "a=fmtp" parameters and a missing "a=msid-semantic" attribute.
+
+ICE
+...
+
+ * Make "closed" the final ICE transport state, and let ICE fail when no local
+   candidates were gathered instead of staying in the "new" state.
+ * Make the `server` example send its offer without waiting for ICE gathering
+   to complete.
+ * Require `aioice` 0.15.1, which is needed for ICE candidate statistics.
+
+DTLS
+....
+
+ * Add RSA cipher suites, for compatibility with servers using RSA
+   certificates.
+
+RTP
+...
+
+ * Document :meth:`RTCRtpSender.replaceTrack`. Replacing a track now keeps the
+   RTP timestamps increasing, resumes sending after a track has ended, and
+   raises a `TypeError` for a track of the wrong kind.
+ * Only set the RTP marker bit at the start of an audio talkspurt, and end a
+   received video frame on its marker bit.
+ * Release every complete frame from the jitter buffer, and give up on a
+   missing video packet after one second, sending a Picture Loss Indication
+   (PLI).
+ * Harden RTP and RTCP parsing against malformed values, which could close the
+   DTLS transport.
+ * Fix retransmission requests for packets lost just after the RTP sequence
+   number wraps.
+ * Fix the contents of RTCP receiver reports, only send RTCP sender reports
+   after sending data, with the time at which they are sent, and handle RTCP
+   SDES packets with several chunks.
+
+Data channels
+.............
+
+ * Harden SCTP against malformed and unexpected peer input. In particular, an
+   SCTP parameter with a length of zero no longer blocks the event loop.
+ * Make a data channel with a `maxPacketLifeTime` of 0 partially reliable,
+   instead of reliable.
+
+Statistics
+..........
+
+ * Add ICE candidate pair and candidate statistics, see
+   :class:`RTCIceCandidatePairStats` and :class:`RTCIceCandidateStats`.
+ * Add more of the mandatory RTP stream statistics: `bytesReceived`,
+   `nackCount` and `trackIdentifier` for inbound streams, `nackCount`,
+   `framesEncoded` and `framesSent` for outbound streams, and the `localId` and
+   `remoteId` links between local and remote statistics.
+ * Fix RTP stream statistics to follow the WebRTC statistics specification:
+   each RTP stream has its own ID, `jitter` is in seconds, `fractionLost` is a
+   fraction, and packet and byte counters include retransmissions.
+
+Media
+.....
+
+ * Fix :class:`~aiortc.contrib.media.MediaPlayer` looping: keep timestamps
+   increasing, and keep looping files whose decoders hold back frames.
+ * Fix the video size of :class:`~aiortc.contrib.media.MediaRecorder` when
+   audio arrives first, and record video faster than 30 frames per second.
+
+1.16.0
+------
+
+ * Add support for :attr:`RTCConfiguration.iceTransportPolicy`.
+ * Raise the advertised maximum data channel message size to 256 KiB, and make
+   :meth:`RTCDataChannel.send` raise a `ValueError` for messages larger than
+   the remote peer accepts. This limit defaults to 64 KiB if the peer does not
+   announce one.
+ * Fix several data channel closing bugs which could lose messages or leave a
+   channel stuck in the "closing" state.
+ * Fix several SCTP partial reliability bugs which could lose messages or stall
+   a stream or association when using `maxPacketLifeTime` or `maxRetransmits`.
+ * Fix SCTP flight size accounting for abandoned and retransmitted chunks.
+ * Deliver every complete message when reassembling an SCTP stream, instead of
+   leaving some queued until another chunk arrives.
+ * Initiate the SCTP association from both endpoints, so that it no longer
+   depends on both sides agreeing on which one starts.
+ * Derive the SCTP role and data channel stream identifier parity from the DTLS
+   role instead of the ICE role, as required by RFC 8832.
+ * Reduce the maximum SCTP packet size to 1189 bytes, to fit the minimum IPv6
+   MTU.
+ * Send a Picture Loss Indication (PLI) when a video frame fails to decode, and
+   keep the decoder running after an audio decode error.
+ * Raise the video jitter buffer capacity to 512 packets.
+ * Always use two-byte VP8 picture IDs, so that SFUs can rewrite them.
+ * Disable TLS session tickets for DTLS, which reduces the size of the last
+   handshake flight.
+ * Keep the DTLS retransmission timer running after the handshake, in
+   preparation for DTLS 1.3.
+ * Do not log an unretrieved exception when closing an
+   :class:`RTCPeerConnection` right after applying a session description.
+ * Require `aioice` 0.12.0, which is needed to enforce
+   :attr:`RTCConfiguration.iceTransportPolicy`.
+ * Relax versioned dependency on PyAV to allow version 18.x and 19.x.
+ * Add support for Python 3.15, drop end-of-life Python 3.10.
+
+1.15.0
+------
+
+ * Add support for :attr:`RTCConfiguration.alwaysNegotiateDataChannels`.
+ * Use the same same ICE credentials for all media sections.
+ * Harden SCTP packet parsing against chunks with an invalid length.
+ * Relax versioned dependency on PyAV to allow version 17.x. This fixes a
+   per-frame memory leak.
+
 1.14.0
 ------
 

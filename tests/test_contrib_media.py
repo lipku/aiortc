@@ -1,19 +1,31 @@
 import asyncio
 import errno
+import fractions
 import os
 import tempfile
 import time
 import wave
-from collections.abc import Iterator
-from typing import Any
+from collections.abc import Iterator, Sequence
+from typing import Any, Optional, cast
 from unittest import TestCase
 from unittest.mock import patch
 
 import av
 import av.container
 import av.stream
-from aiortc.contrib.media import MediaBlackhole, MediaPlayer, MediaRecorder, MediaRelay
-from aiortc.mediastreams import AudioStreamTrack, MediaStreamError, VideoStreamTrack
+from aiortc.contrib.media import (
+    MediaBlackhole,
+    MediaPlayer,
+    MediaRecorder,
+    MediaRelay,
+    PlaybackTimeline,
+)
+from aiortc.mediastreams import (
+    AudioStreamTrack,
+    MediaStreamError,
+    MediaStreamTrack,
+    VideoStreamTrack,
+)
 
 from .codecs import CodecTestCase
 from .utils import asynctest
@@ -35,6 +47,34 @@ def get_stream_duration(stream: av.stream.Stream) -> float:
             return 0.0
     else:
         return float(stream.duration * stream.time_base)
+
+
+class FrameStreamTrack(MediaStreamTrack):
+    """
+    A track which delivers the given frames as fast as they are read.
+    """
+
+    def __init__(
+        self,
+        kind: str,
+        frames: Sequence[av.frame.Frame],
+        start: Optional[asyncio.Event] = None,
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.finished = asyncio.Event()
+        self._frames = list(frames)
+        self._start = start
+
+    async def recv(self) -> av.frame.Frame:
+        if self._start is not None:
+            await self._start.wait()
+        await asyncio.sleep(0)
+        if not self._frames:
+            self.finished.set()
+            self.stop()
+            raise MediaStreamError
+        return self._frames.pop(0)
 
 
 class VideoStreamTrackUhd(VideoStreamTrack):
@@ -98,16 +138,16 @@ class MediaTestCase(CodecTestCase):
                 samples=audio_samples, pts=audio_pts, sample_rate=audio_rate
             )
             audio_pts += audio_samples
-            for packet in audio_stream.encode(audio_frame):
-                container.mux(packet)
+            for audio_packet in audio_stream.encode(audio_frame):
+                container.mux(audio_packet)
 
-            for packet in video_stream.encode(video_frame):
-                container.mux(packet)
+            for video_packet in video_stream.encode(video_frame):
+                container.mux(video_packet)
 
-        for packet in audio_stream.encode(None):
-            container.mux(packet)
-        for packet in video_stream.encode(None):
-            container.mux(packet)
+        for audio_packet in audio_stream.encode(None):
+            container.mux(audio_packet)
+        for video_packet in video_stream.encode(None):
+            container.mux(video_packet)
         container.close()
 
         return path
@@ -203,6 +243,20 @@ class MediaBlackholeTest(TestCase):
 
 
 class MediaRelayTest(MediaTestCase):
+    async def recv(
+        self, proxy1: MediaStreamTrack, proxy2: MediaStreamTrack
+    ) -> tuple[av.AudioFrame | MediaStreamError, av.AudioFrame | MediaStreamError]:
+        """
+        Wrapper around `asyncio.gather` to keep mypy happy.
+        """
+        results = await asyncio.gather(
+            proxy1.recv(), proxy2.recv(), return_exceptions=True
+        )
+        return cast(
+            tuple[av.AudioFrame | MediaStreamError, av.AudioFrame | MediaStreamError],
+            results,
+        )
+
     @asynctest
     async def test_audio_stop_consumer(self) -> None:
         source = AudioStreamTrack()
@@ -213,7 +267,7 @@ class MediaRelayTest(MediaTestCase):
         # read some frames
         samples_per_frame = 160
         for pts in range(0, 2 * samples_per_frame, samples_per_frame):
-            frame1, frame2 = await asyncio.gather(proxy1.recv(), proxy2.recv())
+            frame1, frame2 = await self.recv(proxy1, proxy2)
 
             assert isinstance(frame1, av.AudioFrame)
             self.assertEqual(frame1.format.name, "s16")
@@ -232,9 +286,7 @@ class MediaRelayTest(MediaTestCase):
 
         # continue reading
         for i in range(2):
-            exc1, frame3 = await asyncio.gather(
-                proxy1.recv(), proxy2.recv(), return_exceptions=True
-            )
+            exc1, frame3 = await self.recv(proxy1, proxy2)
             self.assertIsInstance(exc1, MediaStreamError)
             self.assertIsInstance(frame3, av.AudioFrame)
 
@@ -251,7 +303,7 @@ class MediaRelayTest(MediaTestCase):
         # read some frames
         samples_per_frame = 160
         for pts in range(0, 2 * samples_per_frame, samples_per_frame):
-            frame1, frame2 = await asyncio.gather(proxy1.recv(), proxy2.recv())
+            frame1, frame2 = await self.recv(proxy1, proxy2)
 
             assert isinstance(frame1, av.AudioFrame)
             self.assertEqual(frame1.format.name, "s16")
@@ -270,9 +322,7 @@ class MediaRelayTest(MediaTestCase):
 
         # continue reading
         for i in range(2):
-            exc1, frame3 = await asyncio.gather(
-                proxy1.recv(), proxy2.recv(), return_exceptions=True
-            )
+            exc1, frame3 = await self.recv(proxy1, proxy2)
             self.assertIsInstance(exc1, MediaStreamError)
             self.assertIsInstance(frame3, av.AudioFrame)
 
@@ -289,7 +339,7 @@ class MediaRelayTest(MediaTestCase):
         # read some frames
         samples_per_frame = 160
         for pts in range(0, 2 * samples_per_frame, samples_per_frame):
-            frame1, frame2 = await asyncio.gather(proxy1.recv(), proxy2.recv())
+            frame1, frame2 = await self.recv(proxy1, proxy2)
 
             assert isinstance(frame1, av.AudioFrame)
             self.assertEqual(frame1.format.name, "s16")
@@ -309,9 +359,7 @@ class MediaRelayTest(MediaTestCase):
         # continue reading
         await asyncio.gather(proxy1.recv(), proxy2.recv())
         for i in range(2):
-            exc1, exc2 = await asyncio.gather(
-                proxy1.recv(), proxy2.recv(), return_exceptions=True
-            )
+            exc1, exc2 = await self.recv(proxy1, proxy2)
             self.assertIsInstance(exc1, MediaStreamError)
             self.assertIsInstance(exc2, MediaStreamError)
 
@@ -325,7 +373,7 @@ class MediaRelayTest(MediaTestCase):
         # read some frames
         samples_per_frame = 160
         for pts in range(0, 2 * samples_per_frame, samples_per_frame):
-            frame1, frame2 = await asyncio.gather(proxy1.recv(), proxy2.recv())
+            frame1, frame2 = await self.recv(proxy1, proxy2)
 
             assert isinstance(frame1, av.AudioFrame)
             self.assertEqual(frame1.format.name, "s16")
@@ -344,9 +392,7 @@ class MediaRelayTest(MediaTestCase):
 
         # continue reading
         for i in range(2):
-            exc1, exc2 = await asyncio.gather(
-                proxy1.recv(), proxy2.recv(), return_exceptions=True
-            )
+            exc1, exc2 = await self.recv(proxy1, proxy2)
             self.assertIsInstance(exc1, MediaStreamError)
             self.assertIsInstance(exc2, MediaStreamError)
 
@@ -360,7 +406,7 @@ class MediaRelayTest(MediaTestCase):
         # read some frames
         samples_per_frame = 160
         for pts in range(0, 2 * samples_per_frame, samples_per_frame):
-            frame1, frame2 = await asyncio.gather(proxy1.recv(), proxy2.recv())
+            frame1, frame2 = await self.recv(proxy1, proxy2)
 
             assert isinstance(frame1, av.AudioFrame)
             self.assertEqual(frame1.format.name, "s16")
@@ -376,9 +422,9 @@ class MediaRelayTest(MediaTestCase):
 
         # skip some frames
         timestamp = 5 * samples_per_frame
-        await asyncio.sleep(source._start + (timestamp / 8000) - time.time())
+        await asyncio.sleep(source._start + (timestamp / 8000) - time.monotonic())
 
-        frame1, frame2 = await asyncio.gather(proxy1.recv(), proxy2.recv())
+        frame1, frame2 = await self.recv(proxy1, proxy2)
 
         assert isinstance(frame1, av.AudioFrame)
         self.assertEqual(frame1.format.name, "s16")
@@ -397,9 +443,7 @@ class MediaRelayTest(MediaTestCase):
 
         # continue reading
         for i in range(2):
-            exc1, frame3 = await asyncio.gather(
-                proxy1.recv(), proxy2.recv(), return_exceptions=True
-            )
+            exc1, frame3 = await self.recv(proxy1, proxy2)
             self.assertIsInstance(exc1, MediaStreamError)
             self.assertIsInstance(frame3, av.AudioFrame)
 
@@ -611,20 +655,47 @@ class MediaPlayerTest(MediaTestCase):
 
     @asynctest
     async def test_video_file_mpegts_looping(self) -> None:
-        path = self.create_video_file("test.ts", duration=5)
+        path = self.create_video_file("test.ts", duration=1)
         player = self.createMediaPlayer(path, loop=True)
 
-        # read all frames, then loop and re-read all frames
+        # Read all frames, then loop and re-read all frames.
         self.assertEqual(player.video.readyState, "live")
-        for i in range(100):
+        for i in range(60):
             frame = await player.video.recv()
             self.assertVideo(frame)
 
-        # read one more time, forcing a second loop
+        # Read one more time, forcing a second loop.
         await player.video.recv()
         self.assertEqual(player.video.readyState, "live")
 
-        # stop the player
+        # Stop the player.
+        player.video.stop()
+
+    @asynctest
+    async def test_audio_and_video_file_mpegts_looping(self) -> None:
+        path = self.create_audio_and_video_file("test.ts", duration=1)
+        player = self.createMediaPlayer(path, loop=True)
+
+        async def last_time(track: MediaStreamTrack, count: int) -> float:
+            for i in range(count):
+                data = await track.recv()
+            return float(data.pts * data.time_base)
+
+        # Play the file twice, timestamps keep increasing across the loop.
+        start = time.monotonic()
+        audio_time, video_time = await asyncio.gather(
+            last_time(player.audio, 100), last_time(player.video, 60)
+        )
+        self.assertEqual(player.audio.readyState, "live")
+        self.assertEqual(player.video.readyState, "live")
+        self.assertGreater(audio_time, 1.5)
+        self.assertGreater(video_time, 1.5)
+
+        # Playback is paced in real time.
+        self.assertGreater(time.monotonic() - start, 1.5)
+
+        # Stop the player.
+        player.audio.stop()
         player.video.stop()
 
     @asynctest
@@ -686,7 +757,7 @@ class MediaPlayerNoDecodeTest(MediaPlayerTest):
 class MediaRecorderTest(MediaTestCase):
     def assertAudioStream(self, stream: av.stream.Stream, codec_name: str) -> None:
         assert isinstance(stream, av.AudioStream)
-        self.assertEqual(stream.codec.name, codec_name)
+        self.assertEqual(stream.codec_context.codec.name, codec_name)
 
         self.assertGreater(get_stream_duration(stream), 0)
 
@@ -698,7 +769,7 @@ class MediaRecorderTest(MediaTestCase):
         height: int = 480,
     ) -> None:
         assert isinstance(stream, av.VideoStream)
-        self.assertEqual(stream.codec.name, codec_name)
+        self.assertEqual(stream.codec_context.codec.name, codec_name)
 
         self.assertGreater(get_stream_duration(stream), 0)
 
@@ -717,7 +788,7 @@ class MediaRecorderTest(MediaTestCase):
         # Check audio recording.
         with av.open(path, "r") as container:
             self.assertEqual(len(container.streams), 1)
-            self.assertIn(container.streams[0].codec.name, codec_names)
+            self.assertIn(container.streams[0].codec_context.codec.name, codec_names)
             self.assertGreater(get_stream_duration(container.streams[0]), 0)
 
     @asynctest
@@ -767,6 +838,126 @@ class MediaRecorderTest(MediaTestCase):
             self.assertVideoStream(container.streams[1], "h264")
 
     @asynctest
+    async def test_audio_and_video_mp4_audio_first(self) -> None:
+        path = self.temporary_path("test.mp4")
+        audio = FrameStreamTrack(
+            "audio",
+            self.create_audio_frames(layout="mono", sample_rate=48000, count=50),
+        )
+        video = FrameStreamTrack(
+            "video",
+            self.create_video_frames(width=1280, height=720, count=30),
+            start=audio.finished,
+        )
+        recorder = MediaRecorder(path)
+        recorder.addTrack(audio)
+        recorder.addTrack(video)
+        await recorder.start()
+        await asyncio.wait_for(video.finished.wait(), timeout=5)
+        await recorder.stop()
+
+        # The video size comes from its first frame, though audio came first.
+        with av.open(path, "r") as container:
+            self.assertEqual(len(container.streams), 2)
+
+            self.assertAudioStream(container.streams[0], "aac")
+            self.assertVideoStream(container.streams[1], "h264", width=1280, height=720)
+
+    @asynctest
+    async def test_audio_and_video_mp4_untimed(self) -> None:
+        path = self.temporary_path("test.mp4")
+        audio_frames = self.create_audio_frames(
+            layout="mono", sample_rate=48000, count=50
+        )
+        for frame in audio_frames:
+            frame.pts = None
+        audio = FrameStreamTrack("audio", audio_frames)
+        video = FrameStreamTrack("video", [], start=asyncio.Event())
+        recorder = MediaRecorder(path)
+        recorder.addTrack(audio)
+        recorder.addTrack(video)
+        await recorder.start()
+        await asyncio.wait_for(audio.finished.wait(), timeout=5)
+        await recorder.stop()
+
+        # Audio without timestamps cannot be held, so it is written at once.
+        with av.open(path, "r") as container:
+            self.assertAlmostEqual(
+                get_stream_duration(container.streams.audio[0]), 1, delta=0.1
+            )
+
+    @asynctest
+    async def test_audio_and_video_mp4_video_ended(self) -> None:
+        path = self.temporary_path("test.mp4")
+        audio = FrameStreamTrack(
+            "audio",
+            self.create_audio_frames(layout="mono", sample_rate=48000, count=50),
+        )
+        video = FrameStreamTrack("video", [])
+        recorder = MediaRecorder(path)
+        recorder.addTrack(audio)
+        recorder.addTrack(video)
+        await recorder.start()
+        await asyncio.wait_for(audio.finished.wait(), timeout=5)
+
+        # A video track which ended does not hold back the audio.
+        self.assertTrue(os.path.exists(path))
+        await recorder.stop()
+
+        with av.open(path, "r") as container:
+            self.assertAudioStream(container.streams.audio[0], "aac")
+
+    @asynctest
+    async def test_audio_and_video_mp4_video_late(self) -> None:
+        path = self.temporary_path("test.mp4")
+        audio = FrameStreamTrack(
+            "audio",
+            self.create_audio_frames(layout="mono", sample_rate=48000, count=200),
+        )
+        video = FrameStreamTrack(
+            "video",
+            self.create_video_frames(width=1280, height=720, count=30),
+            start=audio.finished,
+        )
+        recorder = MediaRecorder(path)
+        recorder.addTrack(audio)
+        recorder.addTrack(video)
+        await recorder.start()
+        with self.assertLogs("aiortc.contrib.media", "WARNING"):
+            await asyncio.wait_for(video.finished.wait(), timeout=5)
+        await recorder.stop()
+
+        # The audio was written after 3 seconds, and the late video was dropped.
+        with av.open(path, "r") as container:
+            self.assertEqual(len(container.streams.video), 0)
+            self.assertAlmostEqual(
+                get_stream_duration(container.streams.audio[0]), 4, delta=0.1
+            )
+
+    @asynctest
+    async def test_audio_and_video_mp4_video_missing(self) -> None:
+        path = self.temporary_path("test.mp4")
+        audio = FrameStreamTrack(
+            "audio",
+            self.create_audio_frames(layout="mono", sample_rate=48000, count=50),
+        )
+        video = FrameStreamTrack("video", [], start=asyncio.Event())
+        recorder = MediaRecorder(path)
+        recorder.addTrack(audio)
+        recorder.addTrack(video)
+        await recorder.start()
+        await asyncio.wait_for(audio.finished.wait(), timeout=5)
+
+        # The audio is held while waiting for the video, then written on stop.
+        self.assertFalse(os.path.exists(path))
+        await recorder.stop()
+
+        with av.open(path, "r") as container:
+            self.assertAlmostEqual(
+                get_stream_duration(container.streams.audio[0]), 1, delta=0.1
+            )
+
+    @asynctest
     async def test_audio_and_video_webm(self) -> None:
         path = self.temporary_path("test.webm")
         recorder = MediaRecorder(path)
@@ -782,6 +973,26 @@ class MediaRecorderTest(MediaTestCase):
 
             self.assertAudioStream(container.streams[0], "opus")
             self.assertVideoStream(container.streams[1], "vp8")
+
+    @asynctest
+    async def test_video_mp4_untimed(self) -> None:
+        path = self.temporary_path("test.mp4")
+        video_frames = [av.VideoFrame(width=320, height=240) for i in range(30)]
+        for frame in video_frames:
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+        video = FrameStreamTrack("video", video_frames)
+        recorder = MediaRecorder(path)
+        recorder.addTrack(video)
+        await recorder.start()
+        await asyncio.wait_for(video.finished.wait(), timeout=5)
+        await recorder.stop()
+
+        # Frames without timestamps are played at the stream's rate.
+        with av.open(path, "r") as container:
+            self.assertAlmostEqual(
+                get_stream_duration(container.streams[0]), 1, delta=0.1
+            )
 
     @asynctest
     async def test_video_png(self) -> None:
@@ -812,6 +1023,28 @@ class MediaRecorderTest(MediaTestCase):
             self.assertVideoStream(container.streams[0], "h264")
 
     @asynctest
+    async def test_video_mp4_60fps(self) -> None:
+        path = self.temporary_path("test.mp4")
+        video = FrameStreamTrack(
+            "video",
+            [
+                self.create_video_frame(width=320, height=240, pts=i * 1500)
+                for i in range(60)
+            ],
+        )
+        recorder = MediaRecorder(path)
+        recorder.addTrack(video)
+        await recorder.start()
+        await asyncio.wait_for(video.finished.wait(), timeout=5)
+        await recorder.stop()
+
+        # Each frame keeps its own timestamp.
+        with av.open(path, "r") as container:
+            self.assertVideoStream(container.streams[0], "h264", width=320, height=240)
+            pts = [frame.pts for frame in container.decode(video=0)]
+            self.assertEqual(len(set(pts)), 60)
+
+    @asynctest
     async def test_video_mp4_uhd(self) -> None:
         path = self.temporary_path("test.mp4")
         recorder = MediaRecorder(path)
@@ -840,3 +1073,27 @@ class MediaRecorderTest(MediaTestCase):
         with av.open(path, "r") as container:
             self.assertEqual(len(container.streams), 1)
             self.assertVideoStream(container.streams[0], "vp8")
+
+
+class PlaybackTimelineTest(TestCase):
+    def test_restart(self) -> None:
+        audio_time_base = fractions.Fraction(1, 48000)
+        video_time_base = fractions.Fraction(1, 90000)
+        timeline = PlaybackTimeline()
+
+        # Each stream starts at 0. The audio lasts 1.2s, the video 1s.
+        self.assertEqual(timeline.timestamp("audio", 960, 960, audio_time_base), 0)
+        self.assertEqual(timeline.timestamp("video", 6000, 3000, video_time_base), 0)
+        self.assertEqual(
+            timeline.timestamp("audio", 57600, 960, audio_time_base), 56640
+        )
+        self.assertEqual(
+            timeline.timestamp("video", 93000, 3000, video_time_base), 87000
+        )
+
+        # After a loop, both streams resume where the longest one ended.
+        timeline.restart()
+        self.assertEqual(timeline.timestamp("audio", 960, 960, audio_time_base), 57600)
+        self.assertEqual(
+            timeline.timestamp("video", 6000, 3000, video_time_base), 108000
+        )

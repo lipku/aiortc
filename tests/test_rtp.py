@@ -7,12 +7,14 @@ from aiortc import rtp
 from aiortc.rtcrtpparameters import RTCRtpHeaderExtensionParameters, RTCRtpParameters
 from aiortc.rtp import (
     RtcpByePacket,
+    RtcpDlrrInfo,
     RtcpPacket,
     RtcpPsfbPacket,
     RtcpRrPacket,
     RtcpRtpfbPacket,
     RtcpSdesPacket,
     RtcpSrPacket,
+    RtcpXrPacket,
     RtpPacket,
     clamp_packets_lost,
     pack_header_extensions,
@@ -38,10 +40,10 @@ def create_audio_frame(
 ) -> AudioFrame:
     frame = AudioFrame(format="s16", layout=layout, samples=samples)
     for p in frame.planes:
-        buf = bytearray()
+        buf = b""
         for i in range(samples):
             sample = int(sample_func(i) * 32767)
-            buf.extend(int.to_bytes(sample, 2, sys.byteorder, signed=True))
+            buf += int.to_bytes(sample, 2, sys.byteorder, signed=True)
         p.update(buf)
     frame.pts = pts
     frame.sample_rate = sample_rate
@@ -168,6 +170,41 @@ class RtcpPacketTest(TestCase):
         )
         self.assertEqual(bytes(packet), data)
 
+    def test_sdes_chunk_alignment(self) -> None:
+        # Each chunk ends with one to four null octets (RFC 3550 section 6.5).
+        for value, nulls in ((b"a", 1), (b"abcd", 2), (b"abc", 3), (b"ab", 4)):
+            with self.subTest(nulls=nulls):
+                first = b"\x00\x00\x00\x01" + bytes([1, len(value)]) + value
+                first += b"\x00" * nulls
+                self.assertEqual(len(first) % 4, 0)
+                second = b"\x00\x00\x00\x02" + b"\x01\x05cname" + b"\x00"
+                payload = first + second
+                data = bytes([0x82, 0xCA, 0, len(payload) // 4]) + payload
+
+                packets = RtcpPacket.parse(data)
+                self.assertEqual(len(packets), 1)
+                packet = self.ensureIsInstance(packets[0], RtcpSdesPacket)
+                self.assertEqual([c.ssrc for c in packet.chunks], [1, 2])
+                self.assertEqual(packet.chunks[0].items, [(1, value)])
+                self.assertEqual(packet.chunks[1].items, [(1, b"cname")])
+
+                # Check the packet is written back identically.
+                self.assertEqual(bytes(packet), data)
+
+    def test_sdes_cname(self) -> None:
+        packet = RtcpSdesPacket.cname(
+            1831097322, "{63f459ea-41fe-4474-9d33-9707c9ee79d1}"
+        )
+        self.assertEqual(bytes(packet), load("rtcp_sdes.bin"))
+
+    def test_sdes_item_length_truncated(self) -> None:
+        # The last octet holds an item type, but no length octet.
+        data = bytes.fromhex("81ca00020000000101016102")
+
+        with self.assertRaises(ValueError) as cm:
+            RtcpPacket.parse(data)
+        self.assertEqual(str(cm.exception), "RTCP SDES item is truncated")
+
     def test_sdes_item_truncated(self) -> None:
         data = load("rtcp_sdes_item_truncated.bin")
 
@@ -225,12 +262,88 @@ class RtcpPacketTest(TestCase):
         )
         self.assertEqual(bytes(packet), data)
 
+    def test_rtpfb_sequence_number_wrap(self) -> None:
+        # The bitmask reports the packets after PID, modulo 2^16
+        # (RFC 4585 section 6.2.1).
+        data = (
+            b"\x81\xcd\x00\x03"
+            + b"\x00\x00\x04\xd2\x00\x00\x08\xae"
+            + b"\xff\xff\x00\x03"
+        )
+        packets = RtcpPacket.parse(data)
+        self.assertEqual(len(packets), 1)
+
+        packet = self.ensureIsInstance(packets[0], RtcpRtpfbPacket)
+        self.assertEqual(packet.lost, [65535, 0, 1])
+
     def test_rtpfb_invalid(self) -> None:
         data = load("rtcp_rtpfb_invalid.bin")
 
         with self.assertRaises(ValueError) as cm:
             RtcpPacket.parse(data)
         self.assertEqual(str(cm.exception), "RTCP RTP feedback length is invalid")
+
+    def test_xr_dlrr(self) -> None:
+        data = (
+            b"\x80\xcf\x00\x08\x00\x00\x04\xd2"
+            + b"\x05\x00\x00\x06"
+            + b"\x00\x00\x09\x29\x11\x22\x33\x44\x00\x01\x00\x00"
+            + b"\x00\x00\x0d\x80\x00\x00\x00\x00\x00\x00\x00\x00"
+        )
+        [packet] = RtcpPacket.parse(data)
+        self.assertEqual(
+            packet,
+            RtcpXrPacket(
+                ssrc=1234,
+                dlrr=[
+                    RtcpDlrrInfo(ssrc=2345, lrr=0x11223344, dlrr=65536),
+                    RtcpDlrrInfo(ssrc=3456, lrr=0, dlrr=0),
+                ],
+            ),
+        )
+        self.assertEqual(bytes(packet), data)
+
+    def test_xr_rrtr(self) -> None:
+        data = (
+            b"\x80\xcf\x00\x04\x00\x00\x04\xd2"
+            + b"\x04\x00\x00\x02\x01\x23\x45\x67\x89\xab\xcd\xef"
+        )
+        [packet] = RtcpPacket.parse(data)
+        self.assertEqual(
+            packet, RtcpXrPacket(ssrc=1234, ntp_timestamp=0x0123456789ABCDEF)
+        )
+        self.assertEqual(bytes(packet), data)
+
+    def test_xr_other_blocks(self) -> None:
+        # Blocks of other types are skipped, including ones without any contents.
+        data = (
+            b"\x80\xcf\x00\x07\x00\x00\x04\xd2"
+            + b"\xff\x00\x00\x00"
+            + b"\x01\x00\x00\x01\x00\x00\x00\x00"
+            + b"\x04\x00\x00\x02\x01\x23\x45\x67\x89\xab\xcd\xef"
+        )
+        self.assertEqual(
+            RtcpPacket.parse(data),
+            [RtcpXrPacket(ssrc=1234, ntp_timestamp=0x0123456789ABCDEF)],
+        )
+
+    def test_xr_invalid(self) -> None:
+        for data, message in [
+            (b"", "RTCP extended report length is invalid"),
+            # The block header is truncated.
+            (bytes(4) + b"\x04\x00", "RTCP extended report block is truncated"),
+            # The block is shorter than its length.
+            (bytes(4) + b"\x04\x00\x00\x02", "RTCP extended report block is truncated"),
+            (bytes(4) + b"\x04\x00\x00\x00", "RTCP RRTR block length is invalid"),
+            (
+                bytes(4) + b"\x05\x00\x00\x01" + bytes(4),
+                "RTCP DLRR block length is invalid",
+            ),
+        ]:
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError) as cm:
+                    RtcpXrPacket.parse(data)
+                self.assertEqual(str(cm.exception), message)
 
     def test_compound(self) -> None:
         data = load("rtcp_sr.bin") + load("rtcp_sdes.bin")
@@ -385,6 +498,24 @@ class RtpPacketTest(TestCase):
         self.assertEqual(len(packet.payload), 54)
         self.assertEqual(packet.serialize(extensions_map), data)
 
+    def test_with_sdes_mid_invalid(self) -> None:
+        extensions_map = rtp.HeaderExtensionsMap()
+        extensions_map.configure(
+            RTCRtpParameters(
+                headerExtensions=[
+                    RTCRtpHeaderExtensionParameters(
+                        id=9, uri="urn:ietf:params:rtp-hdrext:sdes:mid"
+                    )
+                ]
+            )
+        )
+
+        # A MID which is not UTF-8 matches no "m=" section, so the packet is
+        # discarded rather than routed without it (RFC 9143 sections 9.2 and 15.2).
+        data = load("rtp_with_sdes_mid.bin").replace(b"\x900", b"\x90\xff")
+        with self.assertRaises(ValueError):
+            RtpPacket.parse(data, extensions_map)
+
     def test_with_sdes_mid_truncated(self) -> None:
         data = load("rtp_with_sdes_mid.bin")
 
@@ -487,6 +618,11 @@ class RtpUtilTest(TestCase):
         self.assertEqual(bitrate, 0x3FFFF << 63)
         self.assertEqual(ssrcs, [2529072847])
 
+    def test_unpack_remb_fci_truncated(self) -> None:
+        # Num SSRC is 2, but the FCI carries one SSRC.
+        with self.assertRaises(ValueError):
+            unpack_remb_fci(b"REMB\x02\x00\x00\x00\x96\xbe\x96\xcf")
+
     def test_unpack_header_extensions(self) -> None:
         # none
         self.assertEqual(unpack_header_extensions(0, None), [])
@@ -558,7 +694,7 @@ class RtpUtilTest(TestCase):
         )
 
     def test_map_header_extensions(self) -> None:
-        data = bytearray(
+        data = bytes(
             [
                 0x90,
                 0x64,
@@ -652,6 +788,57 @@ class RtpUtilTest(TestCase):
 
         # TODO: check
         packet.serialize(extensions_map)
+
+    def test_map_header_extensions_bad_length(self) -> None:
+        for uri, attribute, value in [
+            (
+                "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+                "abs_send_time",
+                b"\x12\x34",
+            ),
+            (
+                "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+                "audio_level",
+                b"\xda\x00",
+            ),
+            (
+                "urn:ietf:params:rtp-hdrext:toffset",
+                "transmission_offset",
+                b"\x01\x56\xce\x00",
+            ),
+            (
+                "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+                "transport_sequence_number",
+                b"\xce",
+            ),
+        ]:
+            with self.subTest(attribute=attribute):
+                extensions_map = rtp.HeaderExtensionsMap()
+                extensions_map.configure(
+                    RTCRtpParameters(
+                        headerExtensions=[
+                            RTCRtpHeaderExtensionParameters(id=1, uri=uri),
+                            RTCRtpHeaderExtensionParameters(
+                                id=2, uri="urn:ietf:params:rtp-hdrext:sdes:mid"
+                            ),
+                        ]
+                    )
+                )
+                profile, extension_value = pack_header_extensions(
+                    [(1, value), (2, b"0")]
+                )
+                data = (
+                    b"\x90\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04\xd2"
+                    + profile.to_bytes(2, "big")
+                    + (len(extension_value) // 4).to_bytes(2, "big")
+                    + extension_value
+                )
+
+                # A header extension can be ignored without breaking the RTP
+                # layer (RFC 8285 section 4.1), so only the bad element is.
+                packet = RtpPacket.parse(data, extensions_map)
+                self.assertIsNone(getattr(packet.extensions, attribute))
+                self.assertEqual(packet.extensions.mid, "0")
 
     def test_rtx(self) -> None:
         extensions_map = rtp.HeaderExtensionsMap()
